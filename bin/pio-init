@@ -1,0 +1,235 @@
+#!/usr/bin/env bash
+# pio-init — PlatformIO project init + clangd / VS Code / compile_commands setup
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+Usage: pio-init [pio init options...]
+
+Wrapper around `pio init` that, after a successful init:
+  - writes .vscode/settings.json (clangd)
+  - writes .clangd (ESP32 toolchain flags)
+  - appends ignore entries to .gitignore
+  - generates compile_commands.json via `pio run -t compiledb`
+
+Safe to re-run on the same project (idempotent): existing configs are
+left untouched when unchanged; .gitignore entries are not duplicated.
+
+Extra flag (not passed to pio):
+  --skip-compiledb   Skip compile database generation
+
+Examples:
+  pio-init --board esp32dev
+  pio-init --board esp32dev --project-dir Blinking_LED
+EOF
+}
+
+# Write $2 to path $1 only if missing or content differs.
+write_if_changed() {
+  local dest="$1"
+  local tmp
+  tmp="$(mktemp)"
+  cat > "$tmp"
+  if [[ -f "$dest" ]] && cmp -s "$tmp" "$dest"; then
+    rm -f "$tmp"
+    return 1
+  fi
+  mkdir -p "$(dirname -- "$dest")"
+  mv "$tmp" "$dest"
+  return 0
+}
+
+skip_compiledb=0
+project_dir_arg=""
+pio_args=()
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    --skip-compiledb)
+      skip_compiledb=1
+      shift
+      ;;
+    --project-dir)
+      if [[ $# -lt 2 ]]; then
+        echo "pio-init: --project-dir requires a value" >&2
+        exit 2
+      fi
+      project_dir_arg="$2"
+      pio_args+=("$1" "$2")
+      shift 2
+      ;;
+    --project-dir=*)
+      project_dir_arg="${1#--project-dir=}"
+      pio_args+=("$1")
+      shift
+      ;;
+    -d)
+      if [[ $# -lt 2 ]]; then
+        echo "pio-init: -d requires a value" >&2
+        exit 2
+      fi
+      project_dir_arg="$2"
+      pio_args+=("$1" "$2")
+      shift 2
+      ;;
+    -d*)
+      # PlatformIO-style short option with attached value: -dFoo
+      project_dir_arg="${1#-d}"
+      pio_args+=("$1")
+      shift
+      ;;
+    *)
+      pio_args+=("$1")
+      shift
+      ;;
+  esac
+done
+
+if [[ -n "$project_dir_arg" ]]; then
+  parent="$(dirname -- "$project_dir_arg")"
+  base="$(basename -- "$project_dir_arg")"
+  if [[ -d "$project_dir_arg" ]]; then
+    project_dir="$(cd -- "$project_dir_arg" && pwd)"
+  elif [[ -d "$parent" ]]; then
+    # New project folder: resolve absolute path from existing parent
+    project_dir="$(cd -- "$parent" && pwd)/$base"
+  else
+    echo "pio-init: parent directory does not exist: $parent" >&2
+    exit 1
+  fi
+else
+  project_dir="$(pwd)"
+fi
+
+if ! command -v pio >/dev/null 2>&1; then
+  echo "pio-init: pio not found on PATH" >&2
+  exit 1
+fi
+
+# PlatformIO requires --project-dir to already exist
+if [[ -n "$project_dir_arg" ]]; then
+  mkdir -p -- "$project_dir"
+fi
+
+echo "pio-init: running pio init..."
+pio init "${pio_args[@]}"
+
+# Re-resolve after init in case relative path was used from a different cwd concept
+if [[ -d "$project_dir" ]]; then
+  project_dir="$(cd -- "$project_dir" && pwd)"
+else
+  echo "pio-init: project directory not found after init: $project_dir" >&2
+  exit 1
+fi
+
+echo "pio-init: configuring project at $project_dir"
+
+pio_home="${HOME}/.platformio"
+toolchain_root="${pio_home}/packages/toolchain-xtensa-esp32"
+
+mkdir -p "${project_dir}/.vscode"
+
+settings_file="${project_dir}/.vscode/settings.json"
+if write_if_changed "$settings_file" <<EOF
+{
+  "clangd.arguments": [
+    "--query-driver=${pio_home}/packages/toolchain-*/bin/*",
+    "--compile-commands-dir=${project_dir}"
+  ],
+  "clangd.onConfigChanged": "restart"
+}
+EOF
+then
+  echo "pio-init: wrote $settings_file"
+else
+  echo "pio-init: unchanged $settings_file"
+fi
+
+clangd_file="${project_dir}/.clangd"
+if write_if_changed "$clangd_file" <<EOF
+CompileFlags:
+  Add:
+    - --target=xtensa-esp32-elf
+    - -isystem
+    - ${toolchain_root}/xtensa-esp32-elf/include/c++/8.4.0
+    - -isystem
+    - ${toolchain_root}/xtensa-esp32-elf/include/c++/8.4.0/xtensa-esp32-elf
+    - -isystem
+    - ${toolchain_root}/xtensa-esp32-elf/include/c++/8.4.0/backward
+    - -isystem
+    - ${toolchain_root}/lib/gcc/xtensa-esp32-elf/8.4.0/include
+    - -isystem
+    - ${toolchain_root}/lib/gcc/xtensa-esp32-elf/8.4.0/include-fixed
+    - -isystem
+    - ${toolchain_root}/xtensa-esp32-elf/sys-include
+    - -isystem
+    - ${toolchain_root}/xtensa-esp32-elf/include
+  Remove:
+    - -m*
+    - -fstrict-volatile-bitfields
+    - -fno-tree-switch-conversion
+    - -fno-jump-tables
+  CompilationDatabase: .
+EOF
+then
+  echo "pio-init: wrote $clangd_file"
+else
+  echo "pio-init: unchanged $clangd_file"
+fi
+
+gitignore_entries=(
+  "compile_commands.json"
+  ".clangd"
+  ".cache"
+  ".vscode/.browse.c_cpp.db*"
+  ".vscode/c_cpp_properties.json"
+  ".vscode/launch.json"
+  ".vscode/ipch"
+)
+
+gitignore_path="${project_dir}/.gitignore"
+touch "$gitignore_path"
+
+# Ensure trailing newline before appending
+if [[ -s "$gitignore_path" ]] && [[ "$(tail -c1 "$gitignore_path" | wc -l)" -eq 0 ]]; then
+  printf '\n' >> "$gitignore_path"
+fi
+
+appended=0
+for entry in "${gitignore_entries[@]}"; do
+  if ! grep -Fxq -- "$entry" "$gitignore_path"; then
+    if [[ $appended -eq 0 ]]; then
+      # Blank line separator if file already has content
+      if [[ -s "$gitignore_path" ]]; then
+        printf '\n' >> "$gitignore_path"
+      fi
+    fi
+    printf '%s\n' "$entry" >> "$gitignore_path"
+    appended=1
+  fi
+done
+if [[ $appended -eq 0 ]]; then
+  echo "pio-init: unchanged $gitignore_path"
+else
+  echo "pio-init: updated $gitignore_path"
+fi
+
+if [[ $skip_compiledb -eq 1 ]]; then
+  echo "pio-init: skipping compiledb (--skip-compiledb)"
+  echo "pio-init: done"
+  exit 0
+fi
+
+echo "pio-init: generating compile_commands.json (pio run -t compiledb)..."
+pio run -t compiledb --project-dir "$project_dir"
+
+if [[ ! -f "${project_dir}/compile_commands.json" ]]; then
+  echo "pio-init: warning: compile_commands.json was not created at ${project_dir}/compile_commands.json" >&2
+  exit 1
+fi
+
+echo "pio-init: done"
