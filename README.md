@@ -98,6 +98,8 @@ pio-init --board esp32dev --project-dir Some-Folder-Name
 
 `--project-dir` / `-d` only tells PlatformIO where to create the project. The wrapper creates that directory if needed, resolves the absolute path (or uses the current directory), and writes configs there.
 
+You can also run `pio-init` on an existing PlatformIO project folder (for example from inside the project, or with `--project-dir`). After it finishes, run **Developer: Reload Window** in VS Code / Cursor so clangd picks up the new config and the linter warnings are suppressed.
+
 Extra wrapper flag (not forwarded to `pio`):
 
 ```bash
